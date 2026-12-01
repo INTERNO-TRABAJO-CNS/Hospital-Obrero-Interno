@@ -1,0 +1,121 @@
+name: CNS - CI/CD AWS
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cns-aws-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: 04_imp/backend/pom.xml
+      - name: Compilar Backend
+        shell: bash
+        working-directory: 04_imp/backend
+        run: |
+          set -euo pipefail
+          mvn -B -ntp clean package -DskipTests
+          mapfile -t jars < <(find target -maxdepth 1 -type f -name '*.jar')
+          [[ ${#jars[@]} -eq 1 ]]
+          unzip -p "${jars[0]}" META-INF/MANIFEST.MF | grep '^Start-Class:'
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          cp "${jars[0]}" "$GITHUB_WORKSPACE/release/backend.jar"
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+      - name: Compilar Frontend
+        working-directory: 04_imp/frontend
+        run: |
+          flutter pub get
+          flutter build web --release --dart-define=API_URL=https://cns-hospital-obrero.duckdns.org --dart-define=WS_BASE_URL=wss://cns-hospital-obrero.duckdns.org
+          test -s build/web/index.html
+          test -s build/web/main.dart.js
+          tar -czf "$GITHUB_WORKSPACE/release/frontend.tar.gz" -C build/web .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cns-release
+          path: release/
+          if-no-files-found: error
+          retention-days: 3
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: cns-release
+          path: release
+      - name: Mostrar identificador OIDC (no token)
+        shell: bash
+        run: |
+          curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | python3 -c 'import sys,json,base64; s=json.load(sys.stdin)["value"].split(".")[1]; print("OIDC_SUB="+json.loads(base64.urlsafe_b64decode(s+"="*(-len(s)%4)))["sub"])'
+      - uses: aws-actions/configure-aws-credentials@v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-2
+      - name: Publicar artefactos y desplegar por SSM
+        shell: bash
+        env:
+          BUCKET: ${{ vars.CNS_DEPLOY_BUCKET }}
+        run: |
+          set -euo pipefail
+          [[ -n "$BUCKET" ]]
+          SCRIPT=.github/scripts/cns-remote-deploy.sh
+          SCRIPT_SHA=$(sha256sum "$SCRIPT" | cut -d' ' -f1)
+          VERSION="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          deploy() {
+            local kind=$1 instance=$2 file=$3 base digest command params id result status
+            base="s3://$BUCKET/releases/$kind/$VERSION"
+            digest=$(sha256sum "$file" | cut -d' ' -f1)
+            aws s3 cp "$file" "$base/release" --only-show-errors
+            aws s3 cp "$SCRIPT" "$base/deploy.sh" --only-show-errors
+            command=$(cat <<REMOTE
+          set -eu
+          export PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin AWS_DEFAULT_REGION=us-east-2 AWS_PAGER=''
+          tmp=\$(mktemp)
+          trap 'rm -f "\$tmp"' EXIT
+          aws s3 cp '$base/deploy.sh' "\$tmp" --only-show-errors
+          printf '%s  %s\\n' '$SCRIPT_SHA' "\$tmp" | sha256sum -c -
+          /bin/bash "\$tmp" '$kind' '$base/release' '$digest'
+          REMOTE
+            )
+            params=$(jq -cn --arg c "$command" '{commands:[$c],executionTimeout:["300"]}')
+            id=$(aws ssm send-command --instance-ids "$instance" --document-name AWS-RunShellScript --parameters "$params" --timeout-seconds 120 --query Command.CommandId --output text)
+            for i in {1..90}; do
+              if result=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$instance" --output json 2>/dev/null); then
+                status=$(jq -r .Status <<<"$result")
+                case "$status" in
+                  Success) jq -r .StandardOutputContent <<<"$result"; return 0 ;;
+                  Pending|InProgress|Delayed|Cancelling) ;;
+                  *) jq -r '.Status, .StandardErrorContent, .StandardOutputContent' <<<"$result"; return 1 ;;
+                esac
+              fi
+              sleep 5
+            done
+            echo "SSM sin confirmacion; revisar comando $id" >&2
+            return 1
+          }
+          deploy backend i-032c2e1cf1975eb65 release/backend.jar
+          deploy frontend i-09496177a53f3873b release/frontend.tar.gz
